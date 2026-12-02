@@ -29,7 +29,7 @@ local Translations = {
     },
 }
 
-if GetConvar('qb_locale', 'en') == 'ro' then
+if GetConvar('vanta_locale', GetConvar('qb_locale', 'en')) == 'ro' then
     Lang = Locale:new({
         phrases = Translations,
         warnOnMissing = true,

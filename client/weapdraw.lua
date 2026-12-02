@@ -145,7 +145,7 @@ RegisterNetEvent('qb-weapons:ResetHolster', function()
 end)
 
 RegisterNetEvent('qb-weapons:client:DrawWeapon', function()
-    if GetResourceState('qb-inventory') == 'missing' then return end
+    if GetResourceState('vanta-inventory') == 'missing' then return end
     local sleep
     local weaponCheck = 0
     while true do
@@ -326,9 +326,9 @@ RegisterNetEvent('qb-weapons:client:DrawWeapon', function()
     end
 end)
 
-function CeaseFire()
+function CeaseFire() -- global: used above, before this line runs
     CreateThread(function()
-        if GetResourceState('qb-inventory') == 'missing' then return end
+        if GetResourceState('vanta-inventory') == 'missing' then return end
         while not canFire do
             DisableControlAction(0, 25, true)
             DisablePlayerFiring(PlayerId(), true)

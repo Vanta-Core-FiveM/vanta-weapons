@@ -1,183 +1,138 @@
--- Variables
-local QBCore = exports['qb-core']:GetCoreObject({ 'Functions', 'Shared' })
-local PlayerData = QBCore.Functions.GetPlayerData()
-local CurrentWeaponData, CanShoot, MultiplierAmount, currentWeapon = {}, true, 0, nil
+-- vanta-weapons client: takes weapons out and puts them away when the server says so, reports shots and
+-- rounds left, runs the ammo-loading timer and the repair bench prompt. The server decides everything:
+-- this side asks, then shows what it is told.
 
--- Handlers
+local Current = nil          -- { slot, name, hash, serie, throwable } the weapon the server says is out
+local CurrentWeaponData = {} -- the same, in the shape qb-weapons used (other scripts read it via the event)
+local CanShoot = true
+local shots = 0              -- shots fired since the last report
+local RepairPoints = {}      -- [k] = { IsRepairing }
+local MyRepair = nil         -- { point, readyAt (game timer ms) }
 
-RegisterNetEvent('QBCore:Client:OnPlayerLoaded', function()
-    PlayerData = QBCore.Functions.GetPlayerData()
-    QBCore.Functions.TriggerCallback('qb-weapons:server:GetConfig', function(RepairPoints)
-        for k, data in pairs(RepairPoints) do
-            Config.WeaponRepairPoints[k].IsRepairing = data.IsRepairing
-            Config.WeaponRepairPoints[k].RepairingData = data.RepairingData
+local function componentHash(c) return type(c) == 'string' and joaat(c) or c end
+
+local function isThrowable(name)
+    for _, v in pairs(Config.Throwables) do if name == 'weapon_' .. v then return true end end
+    return false
+end
+
+local function clean(text) return (tostring(text):gsub('~%a~', '')) end
+
+--- Sends the rounds left and the shots fired since the last report (the server only ever lowers ammo).
+local function report()
+    if not Current then return end
+    local ped = PlayerPedId()
+    if shots > 0 then
+        TriggerServerEvent('qb-weapons:server:UpdateWeaponQuality', CurrentWeaponData, shots)
+        shots = 0
+    end
+    if Current.throwable or Config.UnlimitedAmmo[Current.name] then return end
+    if not HasPedGotWeapon(ped, Current.hash, false) then return end -- already taken away: 0 would be wrong
+    TriggerServerEvent('qb-weapons:server:UpdateWeaponAmmo', CurrentWeaponData, GetAmmoInPedWeapon(ped, Current.hash))
+end
+
+local function putAway()
+    local ped = PlayerPedId()
+    if Current then TriggerEvent('qb-weapons:client:DrawWeapon', nil) end
+    SetCurrentPedWeapon(ped, `WEAPON_UNARMED`, true)
+    RemoveAllPedWeapons(ped, true)
+    Current, shots = nil, 0
+    TriggerEvent('qb-weapons:client:SetCurrentWeapon', false, true)
+end
+
+-- ── Taking weapons out and putting them away (the server decides) ──────────
+
+-- vanta-inventory sends this when a weapon item is used (with its slot) or taken away (without one).
+RegisterNetEvent('qb-weapons:client:UseWeapon', function(weaponData)
+    if type(weaponData) ~= 'table' or type(weaponData.name) ~= 'string' then return end
+    local name = weaponData.name:lower()
+    local slot = tonumber(weaponData.slot)
+    local serie = type(weaponData.info) == 'table' and weaponData.info.serie or nil
+    if Current and Current.name == name then
+        local same
+        if serie and Current.serie then same = serie == Current.serie else same = (not slot or slot == Current.slot) end
+        if same then
+            report()
+            TriggerServerEvent('vanta-weapons:server:Holster')
+            return
         end
+    end
+    if not slot then return end
+    report() -- the weapon being swapped out keeps its real ammo
+    TriggerServerEvent('vanta-weapons:server:Equip', slot)
+end)
+
+RegisterNetEvent('vanta-weapons:client:Equip', function(data)
+    local ped = PlayerPedId()
+    local name = data.name
+    local hash = joaat(name)
+    local info = data.info or {}
+    TriggerEvent('qb-weapons:client:DrawWeapon', name)
+    RemoveAllPedWeapons(ped, true)
+    local throwable = isThrowable(name)
+    local ammo = throwable and 1 or (tonumber(info.ammo) or 0)
+    GiveWeaponToPed(ped, hash, ammo, false, false)
+    SetPedAmmo(ped, hash, ammo)
+    SetCurrentPedWeapon(ped, hash, true)
+    for _, attachment in pairs(info.attachments or {}) do
+        if type(attachment) == 'table' and attachment.component then
+            GiveWeaponComponentToPed(ped, hash, componentHash(attachment.component))
+        end
+    end
+    if info.tint then SetPedWeaponTintIndex(ped, hash, info.tint) end
+    Current = { slot = data.slot, name = name, hash = hash, serie = info.serie, throwable = throwable }
+    shots = 0
+    TriggerEvent('qb-weapons:client:SetCurrentWeapon', { slot = data.slot, name = name, info = info }, info.quality == nil or info.quality > 0)
+end)
+
+RegisterNetEvent('vanta-weapons:client:Holster', putAway)
+
+-- Kept for scripts that check the weapon in hand against an item that went away
+RegisterNetEvent('qb-weapons:client:CheckWeapon', function(weaponName)
+    if not Current or type(weaponName) ~= 'string' or Current.name ~= weaponName:lower() then return end
+    TriggerEvent('qb-weapons:ResetHolster')
+    report()
+    TriggerServerEvent('vanta-weapons:server:Holster')
+end)
+
+-- Local state other scripts listened to in qb-weapons
+RegisterNetEvent('qb-weapons:client:SetCurrentWeapon', function(data, bool)
+    CurrentWeaponData = type(data) == 'table' and data or {}
+    CanShoot = bool ~= false
+end)
+
+-- ── Ammo, tints, attachments ───────────────────────────────────────────────
+
+RegisterNetEvent('vanta-weapons:client:Reload', function(duration)
+    report()
+    Util.Progress({ name = 'taking_bullets', label = Lang:t('info.loading_bullets'), duration = duration }, function()
+        TriggerServerEvent('vanta-weapons:server:FinishReload')
+    end, function()
+        TriggerServerEvent('vanta-weapons:server:CancelReload')
+        Util.Notify(Lang:t('error.canceled'), 'error')
     end)
 end)
 
-RegisterNetEvent('QBCore:Client:OnPlayerUnload', function()
-    for k in pairs(Config.WeaponRepairPoints) do
-        Config.WeaponRepairPoints[k].IsRepairing = false
-        Config.WeaponRepairPoints[k].RepairingData = {}
-    end
-end)
-
--- Functions
-
-local function DrawText3Ds(x, y, z, text)
-    SetTextScale(0.35, 0.35)
-    SetTextFont(4)
-    SetTextProportional(1)
-    SetTextColour(255, 255, 255, 215)
-    BeginTextCommandDisplayText('STRING')
-    SetTextCentre(true)
-    AddTextComponentSubstringPlayerName(text)
-    SetDrawOrigin(x, y, z, 0)
-    EndTextCommandDisplayText(0.0, 0.0)
-    local factor = (string.len(text)) / 370
-    DrawRect(0.0, 0.0 + 0.0125, 0.017 + factor, 0.03, 0, 0, 0, 75)
-    ClearDrawOrigin()
-end
-
--- Events
-
-RegisterNetEvent('qb-weapons:client:SyncRepairShops', function(NewData, key)
-    Config.WeaponRepairPoints[key].IsRepairing = NewData.IsRepairing
-    Config.WeaponRepairPoints[key].RepairingData = NewData.RepairingData
+RegisterNetEvent('vanta-weapons:client:SetAmmo', function(ammo)
+    if not Current then return end
+    local ped = PlayerPedId()
+    SetPedAmmo(ped, Current.hash, ammo)
+    TaskReloadWeapon(ped, false)
 end)
 
 RegisterNetEvent('qb-weapons:client:EquipTint', function(weapon, tint)
-    local player = PlayerPedId()
-    SetPedWeaponTintIndex(player, weapon, tint)
+    SetPedWeaponTintIndex(PlayerPedId(), weapon, tint)
 end)
 
-RegisterNetEvent('qb-weapons:client:SetCurrentWeapon', function(data, bool)
-    if data ~= false then
-        CurrentWeaponData = data
-    else
-        CurrentWeaponData = {}
-    end
-    CanShoot = bool
+RegisterNetEvent('vanta-weapons:client:AddComponent', function(weapon, component)
+    GiveWeaponComponentToPed(PlayerPedId(), weapon, componentHash(component))
 end)
 
-RegisterNetEvent('qb-weapons:client:SetWeaponQuality', function(amount)
-    if CurrentWeaponData and next(CurrentWeaponData) then
-        TriggerServerEvent('qb-weapons:server:SetWeaponQuality', CurrentWeaponData, amount)
-    end
+RegisterNetEvent('vanta-weapons:client:RemoveComponent', function(weapon, component)
+    RemoveWeaponComponentFromPed(PlayerPedId(), weapon, componentHash(component))
 end)
 
-RegisterNetEvent('qb-weapons:client:AddAmmo', function(ammoType, amount, itemData)
-    local ped = PlayerPedId()
-    local weapon = GetSelectedPedWeapon(ped)
-
-    if not CurrentWeaponData then
-        QBCore.Functions.Notify(Lang:t('error.no_weapon'), 'error')
-        return
-    end
-
-    if QBCore.Shared.Weapons[weapon]['name'] == 'weapon_unarmed' then
-        QBCore.Functions.Notify(Lang:t('error.no_weapon_in_hand'), 'error')
-        return
-    end
-
-    if QBCore.Shared.Weapons[weapon]['ammotype'] ~= ammoType:upper() then
-        QBCore.Functions.Notify(Lang:t('error.wrong_ammo'), 'error')
-        return
-    end
-
-    local total = GetAmmoInPedWeapon(ped, weapon)
-    local _, maxAmmo = GetMaxAmmo(ped, weapon)
-
-    if total >= maxAmmo then
-        QBCore.Functions.Notify(Lang:t('error.max_ammo'), 'error')
-        return
-    end
-
-    QBCore.Functions.Progressbar('taking_bullets', Lang:t('info.loading_bullets'), Config.ReloadTime, false, true, {
-        disableMovement = false,
-        disableCarMovement = false,
-        disableMouse = false,
-        disableCombat = true,
-    }, {}, {}, {}, function()              -- Done
-        weapon = GetSelectedPedWeapon(ped) -- Get weapon at time of completion
-
-        if QBCore.Shared.Weapons[weapon]?.ammotype ~= ammoType then
-            return QBCore.Functions.Notify(Lang:t('error.wrong_ammo'), 'error')
-        end
-
-        AddAmmoToPed(ped, weapon, amount)
-        TaskReloadWeapon(ped, false)
-        TriggerServerEvent('qb-weapons:server:UpdateWeaponAmmo', CurrentWeaponData, total + amount)
-        TriggerServerEvent('qb-weapons:server:removeWeaponAmmoItem', itemData)
-        TriggerEvent('qb-inventory:client:ItemBox', QBCore.Shared.Items[itemData.name], 'remove')
-        TriggerEvent('QBCore:Notify', Lang:t('success.reloaded'), 'success')
-    end, function()
-        QBCore.Functions.Notify(Lang:t('error.canceled'), 'error')
-    end)
-end)
-
-RegisterNetEvent('qb-weapons:client:UseWeapon', function(weaponData, shootbool)
-    local ped = PlayerPedId()
-    local weaponName = tostring(weaponData.name)
-    local weaponHash = joaat(weaponData.name)
-    if currentWeapon == weaponName then
-        TriggerEvent('qb-weapons:client:DrawWeapon', nil)
-        SetCurrentPedWeapon(ped, `WEAPON_UNARMED`, true)
-        RemoveAllPedWeapons(ped, true)
-        TriggerEvent('qb-weapons:client:SetCurrentWeapon', nil, shootbool)
-        currentWeapon = nil
-    elseif weaponName == 'weapon_stickybomb' or weaponName == 'weapon_pipebomb' or weaponName == 'weapon_smokegrenade' or weaponName == 'weapon_flare' or weaponName == 'weapon_proxmine' or weaponName == 'weapon_ball' or weaponName == 'weapon_molotov' or weaponName == 'weapon_grenade' or weaponName == 'weapon_bzgas' then
-        TriggerEvent('qb-weapons:client:DrawWeapon', weaponName)
-        GiveWeaponToPed(ped, weaponHash, 1, false, false)
-        SetPedAmmo(ped, weaponHash, 1)
-        SetCurrentPedWeapon(ped, weaponHash, true)
-        TriggerEvent('qb-weapons:client:SetCurrentWeapon', weaponData, shootbool)
-        currentWeapon = weaponName
-    elseif weaponName == 'weapon_snowball' then
-        TriggerEvent('qb-weapons:client:DrawWeapon', weaponName)
-        GiveWeaponToPed(ped, weaponHash, 10, false, false)
-        SetPedAmmo(ped, weaponHash, 10)
-        SetCurrentPedWeapon(ped, weaponHash, true)
-        TriggerServerEvent('qb-inventory:server:snowball', 'remove')
-        TriggerEvent('qb-weapons:client:SetCurrentWeapon', weaponData, shootbool)
-        currentWeapon = weaponName
-    else
-        TriggerEvent('qb-weapons:client:DrawWeapon', weaponName)
-        TriggerEvent('qb-weapons:client:SetCurrentWeapon', weaponData, shootbool)
-        local ammo = tonumber(weaponData.info.ammo) or 0
-
-        if weaponName == 'weapon_petrolcan' or weaponName == 'weapon_fireextinguisher' then
-            ammo = 4000
-        end
-
-        GiveWeaponToPed(ped, weaponHash, ammo, false, false)
-        SetPedAmmo(ped, weaponHash, ammo)
-        SetCurrentPedWeapon(ped, weaponHash, true)
-
-        if weaponData.info.attachments then
-            for _, attachment in pairs(weaponData.info.attachments) do
-                GiveWeaponComponentToPed(ped, weaponHash, joaat(attachment.component))
-            end
-        end
-
-        if weaponData.info.tint then
-            SetPedWeaponTintIndex(ped, weaponHash, weaponData.info.tint)
-        end
-
-        currentWeapon = weaponName
-    end
-end)
-
-RegisterNetEvent('qb-weapons:client:CheckWeapon', function(weaponName)
-    if currentWeapon ~= weaponName:lower() then return end
-    local ped = PlayerPedId()
-    TriggerEvent('qb-weapons:ResetHolster')
-    SetCurrentPedWeapon(ped, `WEAPON_UNARMED`, true)
-    RemoveAllPedWeapons(ped, true)
-    currentWeapon = nil
-end)
-
--- Threads
+-- ── Shots ──────────────────────────────────────────────────────────────────
 
 CreateThread(function()
     SetWeaponsNoAutoswap(true)
@@ -185,111 +140,128 @@ end)
 
 CreateThread(function()
     while true do
-        local ped = PlayerPedId()
-        if IsPedArmed(ped, 7) == 1 and (IsControlJustReleased(0, 24) or IsDisabledControlJustReleased(0, 24)) then
-            local weapon = GetSelectedPedWeapon(ped)
-            local ammo = GetAmmoInPedWeapon(ped, weapon)
-            TriggerServerEvent('qb-weapons:server:UpdateWeaponAmmo', CurrentWeaponData, tonumber(ammo))
-            if MultiplierAmount > 0 then
-                TriggerServerEvent('qb-weapons:server:UpdateWeaponQuality', CurrentWeaponData, MultiplierAmount)
-                MultiplierAmount = 0
+        local wait = 250
+        if Current and LocalPlayer.state.isLoggedIn then
+            wait = 0
+            local ped = PlayerPedId()
+            if not CanShoot then DisablePlayerFiring(PlayerId(), true) end
+            if IsPedShooting(ped) then
+                if Current.throwable then
+                    -- the thrown item is used up on the server
+                    Core.Functions.TriggerCallback('prison:server:checkThrowable', function() end, Current.hash)
+                else
+                    shots = shots + 1
+                end
             end
+            -- report when the trigger is let go
+            if IsControlJustReleased(0, 24) or IsDisabledControlJustReleased(0, 24) then report() end
         end
-        Wait(0)
+        Wait(wait)
     end
 end)
 
-CreateThread(function()
-    while true do
-        if LocalPlayer.state.isLoggedIn then
-            local ped = PlayerPedId()
-            if CurrentWeaponData and next(CurrentWeaponData) then
-                if IsPedShooting(ped) or IsControlJustPressed(0, 24) then
-                    local weapon = GetSelectedPedWeapon(ped)
-                    if CanShoot then
-                        if weapon and weapon ~= 0 and QBCore.Shared.Weapons[weapon] then
-                            QBCore.Functions.TriggerCallback('prison:server:checkThrowable', function(result)
-                                if result or GetAmmoInPedWeapon(ped, weapon) <= 0 then return end
-                                MultiplierAmount += 1
-                            end, weapon)
-                            Wait(200)
-                        end
-                    else
-                        if weapon ~= `WEAPON_UNARMED` then
-                            TriggerEvent('qb-weapons:client:CheckWeapon', QBCore.Shared.Weapons[weapon]['name'])
-                            QBCore.Functions.Notify(Lang:t('error.weapon_broken'), 'error')
-                            MultiplierAmount = 0
-                        end
-                    end
-                end
-            end
-        end
-        Wait(0)
+-- ── Repair bench ───────────────────────────────────────────────────────────
+
+local function repairCost()
+    local weapon = Current and Core.Shared.Weapons[Current.hash]
+    local ammotype = weapon and weapon.ammotype
+    local class = type(ammotype) == 'string' and (ammotype:match('^AMMO_(%a+)') or ''):lower() or 'melee'
+    return Config.WeaponRepairCosts[class] or Config.WeaponRepairCosts.default
+end
+
+--- What the bench offers this player: 'take', 'waiting', 'busy', 'repair' or 'nothing'.
+local function benchState(k)
+    if MyRepair and MyRepair.point == k then
+        return GetGameTimer() >= MyRepair.readyAt and 'take' or 'waiting'
     end
+    if RepairPoints[k] and RepairPoints[k].IsRepairing then return 'busy' end
+    return Current and 'repair' or 'nothing'
+end
+
+local function benchText(k)
+    local state = benchState(k)
+    if state == 'take' then return Lang:t('info.take_weapon_back') end
+    if state == 'waiting' then return Lang:t('info.weapon_will_repair') end
+    if state == 'busy' then return Lang:t('info.repairshop_not_usable') end
+    if state == 'repair' then return Lang:t('info.repair_weapon_price', { value = repairCost() }) end
+    return Lang:t('error.no_weapon_in_hand')
+end
+
+local function useBench(k)
+    local state = benchState(k)
+    if state == 'take' then
+        TriggerServerEvent('qb-weapons:server:TakeBackWeapon', k)
+    elseif state == 'repair' then
+        report()
+        Core.Functions.TriggerCallback('qb-weapons:server:RepairWeapon', function() end, k, { slot = Current.slot })
+    end
+end
+
+local function loadBenches()
+    Core.Functions.TriggerCallback('qb-weapons:server:GetConfig', function(points)
+        RepairPoints = points or {}
+    end)
+end
+
+RegisterNetEvent('qb-weapons:client:SyncRepairShops', function(data, k)
+    if type(data) == 'table' then RepairPoints[k] = { IsRepairing = data.IsRepairing } end
+end)
+
+RegisterNetEvent('vanta-weapons:client:MyRepair', function(data)
+    MyRepair = data and { point = data.point, readyAt = GetGameTimer() + data.readyIn * 1000 } or nil
+end)
+
+RegisterNetEvent('Vanta:Client:OnPlayerLoaded', loadBenches)
+RegisterNetEvent('Vanta:Client:OnPlayerUnload', function()
+    putAway()
+    MyRepair, RepairPoints = nil, {}
+end)
+AddEventHandler('onResourceStart', function(name)
+    if name == GetCurrentResourceName() and LocalPlayer.state.isLoggedIn then loadBenches() end
 end)
 
 CreateThread(function()
+    if Config.UseTarget then
+        while GetResourceState('vanta-target') ~= 'started' do Wait(100) end
+        for k, point in ipairs(Config.WeaponRepairPoints) do
+            exports['vanta-target']:AddCircleZone('vanta_weaponrepair_' .. k, point.coords, 1.0, { name = 'vanta_weaponrepair_' .. k, useZ = true }, {
+                options = {
+                    { icon = 'fas fa-wrench', label = Lang:t('info.repair_target'), action = function() useBench(k) end,
+                        canInteract = function() return benchState(k) == 'repair' end },
+                    { icon = 'fas fa-hand-holding', label = Lang:t('info.take_target'), action = function() useBench(k) end,
+                        canInteract = function() return benchState(k) == 'take' end },
+                },
+                distance = Config.RepairDistance,
+            })
+        end
+        return
+    end
+
+    -- [E] prompt when vanta-target is off
+    local shown
     while true do
+        local wait = 1000
         if LocalPlayer.state.isLoggedIn then
-            local inRange = false
-            local ped = PlayerPedId()
-            local pos = GetEntityCoords(ped)
-            for k, data in pairs(Config.WeaponRepairPoints) do
-                local distance = #(pos - data.coords)
-                if distance < 10 then
-                    inRange = true
-                    if distance < 1 then
-                        if data.IsRepairing then
-                            if data.RepairingData.CitizenId ~= PlayerData.citizenid then
-                                DrawText3Ds(data.coords.x, data.coords.y, data.coords.z, Lang:t('info.repairshop_not_usable'))
-                            else
-                                if not data.RepairingData.Ready then
-                                    DrawText3Ds(data.coords.x, data.coords.y, data.coords.z, Lang:t('info.weapon_will_repair'))
-                                else
-                                    DrawText3Ds(data.coords.x, data.coords.y, data.coords.z, Lang:t('info.take_weapon_back'))
-                                end
-                            end
-                        else
-                            if CurrentWeaponData and next(CurrentWeaponData) then
-                                if not data.RepairingData.Ready then
-                                    local WeaponData = QBCore.Shared.Weapons[GetHashKey(CurrentWeaponData.name)]
-                                    local WeaponClass = (QBCore.Shared.SplitStr(WeaponData.ammotype, '_')[2]):lower()
-                                    DrawText3Ds(data.coords.x, data.coords.y, data.coords.z, Lang:t('info.repair_weapon_price', { value = Config.WeaponRepairCosts[WeaponClass] }))
-                                    if IsControlJustPressed(0, 38) then
-                                        QBCore.Functions.TriggerCallback('qb-weapons:server:RepairWeapon', function(HasMoney)
-                                            if HasMoney then
-                                                CurrentWeaponData = {}
-                                            end
-                                        end, k, CurrentWeaponData)
-                                    end
-                                else
-                                    if data.RepairingData.CitizenId ~= PlayerData.citizenid then
-                                        DrawText3Ds(data.coords.x, data.coords.y, data.coords.z, Lang:t('info.repairshop_not_usable'))
-                                    else
-                                        DrawText3Ds(data.coords.x, data.coords.y, data.coords.z, Lang:t('info.take_weapon_back'))
-                                        if IsControlJustPressed(0, 38) then
-                                            TriggerServerEvent('qb-weapons:server:TakeBackWeapon', k, data)
-                                        end
-                                    end
-                                end
-                            else
-                                if data.RepairingData.CitizenId == nil then
-                                    DrawText3Ds(data.coords.x, data.coords.y, data.coords.z, Lang:t('error.no_weapon_in_hand'))
-                                elseif data.RepairingData.CitizenId == PlayerData.citizenid then
-                                    DrawText3Ds(data.coords.x, data.coords.y, data.coords.z, Lang:t('info.take_weapon_back'))
-                                    if IsControlJustPressed(0, 38) then
-                                        TriggerServerEvent('qb-weapons:server:TakeBackWeapon', k, data)
-                                    end
-                                end
-                            end
-                        end
-                    end
-                end
+            local pos = GetEntityCoords(PlayerPedId())
+            local near
+            for k, point in ipairs(Config.WeaponRepairPoints) do
+                local dist = #(pos - point.coords)
+                if dist < 10 then wait = 250 end
+                if dist < 1.5 then near = k break end
             end
-            if not inRange then
-                Wait(1000)
+            if near then
+                wait = 0
+                local text = clean(benchText(near))
+                if text ~= shown then
+                    exports['vanta-core']:DrawText(text, 'left')
+                    shown = text
+                end
+                if IsControlJustPressed(0, 38) then useBench(near) end
+            elseif shown then
+                exports['vanta-core']:HideText()
+                shown = nil
             end
         end
-        Wait(0)
+        Wait(wait)
     end
 end)
